@@ -53,5 +53,8 @@ ${framing}
 
   const caption = res.content.filter((b) => b.type === "text").map((b) => b.text).join("").trim();
   if (!caption) throw new Error("Claude returned an empty caption.");
-  return caption;
+  // Strip rare generation glitches: replacement chars and stray non-target scripts
+  // (e.g. Devanagari) that occasionally slip in; keeps Japanese, Latin and emoji.
+  const cleaned = caption.replace(/[�ऀ-ॿ؀-ۿ]/g, "").replace(/[ \t]{2,}/g, " ");
+  return cleaned.trim();
 }
