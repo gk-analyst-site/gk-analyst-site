@@ -11,10 +11,15 @@ import { publishImage } from "./lib/instagram.js";
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const QUEUE_DIR = path.join(HERE, "content", "launch-queue");
 const REL_QUEUE = "content/launch-queue";
-const POSTED_PATH = path.join(QUEUE_DIR, "posted.json");
-const CONTEXT_PATH = path.join(QUEUE_DIR, "context.json"); // optional {file: "hint"}
-const DRY_RUN = process.env.DRY_RUN === "true";
+const QUEUE_POSTED = path.join(QUEUE_DIR, "posted.json");
+const QUEUE_CONTEXT = path.join(QUEUE_DIR, "context.json");
 
+const GLOVES_DIR = path.join(HERE, "content", "gloves");
+const REL_GLOVES = "content/gloves";
+const GLOVES_STATE = path.join(GLOVES_DIR, "state.json");
+const GLOVES_CONTEXT = path.join(GLOVES_DIR, "context.json");
+
+const DRY_RUN = process.env.DRY_RUN === "true";
 const IMAGE_EXTS = new Set([".jpg", ".jpeg", ".png", ".webp"]);
 const MEDIA_TYPES = { ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".webp": "image/webp" };
 
@@ -46,74 +51,89 @@ async function readJson(p, fallback) {
   return JSON.parse(await readFile(p, "utf8"));
 }
 
+async function listImages(dir, excludeNames = new Set()) {
+  if (!existsSync(dir)) return [];
+  return (await readdir(dir))
+    .filter((f) => IMAGE_EXTS.has(path.extname(f).toLowerCase()))
+    .filter((f) => !excludeNames.has(f))
+    .sort((a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" }));
+}
+
+// Convert webp -> jpg (committed so it has a public URL), then publish as-is.
+function publishAdImage({ relDir, dir, name, ext, caption, repo, igUserId, accessToken }) {
+  let relImage = `${relDir}/${name}`;
+  let sha = process.env.GITHUB_SHA || "main";
+  if (ext === ".webp") {
+    const jpgName = name.replace(/\.webp$/i, ".jpg");
+    execFileSync("ffmpeg", ["-y", "-i", path.join(dir, name), path.join(dir, jpgName)], { stdio: ["ignore", "pipe", "pipe"] });
+    relImage = `${relDir}/${jpgName}`;
+    const newSha = commitPush(relImage, `chore(gloves): add jpg for ${name} [skip ci]`);
+    if (newSha) sha = newSha;
+  }
+  const imageUrl = `https://raw.githubusercontent.com/${repo}/${sha}/instagram-bot/${encodeURI(relImage)}`;
+  console.log(`Publishing image (${imageUrl})...`);
+  return publishImage({ igUserId, accessToken, imageUrl, caption });
+}
+
 async function main() {
   const igUserId = requireEnv("IG_USER_ID");
   const accessToken = requireEnv("IG_ACCESS_TOKEN");
   requireEnv("ANTHROPIC_API_KEY");
   const repo = requireEnv("GITHUB_REPOSITORY");
 
-  if (!existsSync(QUEUE_DIR)) {
-    console.log("No launch-queue folder. Nothing to post.");
-    return;
-  }
-  const postedFile = await readJson(POSTED_PATH, { posted: [] });
-  if (!Array.isArray(postedFile.posted)) postedFile.posted = [];
-  const postedNames = new Set(postedFile.posted.map((p) => p.image));
-  const contextMap = await readJson(CONTEXT_PATH, {});
-
-  const files = (await readdir(QUEUE_DIR))
-    .filter((f) => IMAGE_EXTS.has(path.extname(f).toLowerCase()))
-    .filter((f) => !postedNames.has(f))
-    .sort((a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" }));
-
-  // Pick the next valid image.
-  let name;
-  let buffer;
-  for (const f of files) {
-    const buf = await readFile(path.join(QUEUE_DIR, f));
-    if (looksLikeImage(buf)) { name = f; buffer = buf; break; }
-    console.warn(`Skipping ${f}: not a valid image.`);
-  }
-  if (!name) {
-    console.log("No new launch images queued. Add images to content/launch-queue/ to queue more.");
+  // --- Priority: a NEW model queued in launch-queue ---
+  const qPosted = await readJson(QUEUE_POSTED, { posted: [] });
+  if (!Array.isArray(qPosted.posted)) qPosted.posted = [];
+  const qPostedNames = new Set(qPosted.posted.map((p) => p.image));
+  const qContext = await readJson(QUEUE_CONTEXT, {});
+  for (const name of await listImages(QUEUE_DIR, qPostedNames)) {
+    const buffer = await readFile(path.join(QUEUE_DIR, name));
+    if (!looksLikeImage(buffer)) { console.warn(`Skipping ${name}: not a valid image.`); continue; }
+    const ext = path.extname(name).toLowerCase();
+    console.log(`NEW model from launch-queue: ${name}`);
+    const caption = await generateLaunchCopy(buffer, MEDIA_TYPES[ext] || "image/jpeg", { hint: qContext[name], isNew: true });
+    console.log(`\n--- Caption (NEW) ---\n${caption}\n---------------\n`);
+    if (DRY_RUN) { console.log(`DRY RUN: would post NEW model ${name}. Not posting.`); return; }
+    const mediaId = await publishAdImage({ relDir: REL_QUEUE, dir: QUEUE_DIR, name, ext, caption, repo, igUserId, accessToken });
+    console.log(`Published. Media ID: ${mediaId}`);
+    qPosted.posted.push({ image: name, postedAt: new Date().toISOString(), caption, mediaId });
+    await writeFile(QUEUE_POSTED, JSON.stringify(qPosted, null, 2) + "\n", "utf8");
+    commitPush(`${REL_QUEUE}/posted.json`, `chore(launch-queue): record post ${name} [skip ci]`);
+    console.log("State updated (launch-queue).");
     return;
   }
 
+  // --- Fallback: rotate the evergreen glove catalog so a glove posts every day ---
+  const gloves = await listImages(GLOVES_DIR);
+  if (gloves.length === 0) {
+    console.log("No glove images in content/gloves/ and no new launch images. Nothing to post.");
+    return;
+  }
+  const state = await readJson(GLOVES_STATE, { history: {} });
+  if (!state.history || typeof state.history !== "object") state.history = {};
+  const gContext = await readJson(GLOVES_CONTEXT, {});
+
+  // Pick the least-recently-posted glove (never-posted first).
+  const sorted = gloves.slice().sort((a, b) => {
+    const ta = state.history[a] ? Date.parse(state.history[a]) : 0;
+    const tb = state.history[b] ? Date.parse(state.history[b]) : 0;
+    return ta - tb;
+  });
+  const name = sorted[0];
   const ext = path.extname(name).toLowerCase();
-  const mediaType = MEDIA_TYPES[ext] || "image/jpeg";
-  console.log(`Next launch image: ${name}`);
+  const buffer = await readFile(path.join(GLOVES_DIR, name));
+  console.log(`Lineup glove of the day: ${name}`);
+  const caption = await generateLaunchCopy(buffer, MEDIA_TYPES[ext] || "image/jpeg", { hint: gContext[name], isNew: false });
+  console.log(`\n--- Caption (lineup) ---\n${caption}\n---------------\n`);
+  if (DRY_RUN) { console.log(`DRY RUN: would post glove ${name}. Not posting.`); return; }
 
-  console.log("Generating launch caption with Claude (vision)...");
-  const caption = await generateLaunchCopy(buffer, mediaType, contextMap[name]);
-  console.log(`\n--- Caption ---\n${caption}\n---------------\n`);
-
-  if (DRY_RUN) {
-    console.log(`DRY RUN: would post ${name}. Not posting.`);
-    return;
-  }
-
-  // Instagram needs JPEG/PNG. Convert webp to jpg and commit it so it has a public URL.
-  let relImage = `${REL_QUEUE}/${name}`;
-  let sha = process.env.GITHUB_SHA || "main";
-  if (ext === ".webp") {
-    const jpgName = name.replace(/\.webp$/i, ".jpg");
-    const jpgAbs = path.join(QUEUE_DIR, jpgName);
-    execFileSync("ffmpeg", ["-y", "-i", path.join(QUEUE_DIR, name), jpgAbs], { stdio: ["ignore", "pipe", "pipe"] });
-    relImage = `${REL_QUEUE}/${jpgName}`;
-    const newSha = commitPush(relImage, `chore(launch-queue): add jpg for ${name} [skip ci]`);
-    if (newSha) sha = newSha;
-  }
-
-  const imageUrl = `https://raw.githubusercontent.com/${repo}/${sha}/instagram-bot/${encodeURI(relImage)}`;
-  console.log(`Publishing launch image (${imageUrl})...`);
-  const mediaId = await publishImage({ igUserId, accessToken, imageUrl, caption });
+  const mediaId = await publishAdImage({ relDir: REL_GLOVES, dir: GLOVES_DIR, name, ext, caption, repo, igUserId, accessToken });
   console.log(`Published. Media ID: ${mediaId}`);
-
-  postedFile.posted.push({ image: name, postedAt: new Date().toISOString(), caption, mediaId });
-  await mkdir(QUEUE_DIR, { recursive: true });
-  await writeFile(POSTED_PATH, JSON.stringify(postedFile, null, 2) + "\n", "utf8");
-  commitPush(`${REL_QUEUE}/posted.json`, `chore(launch-queue): record post ${name} [skip ci]`);
-  console.log("State updated.");
+  state.history[name] = new Date().toISOString();
+  await mkdir(GLOVES_DIR, { recursive: true });
+  await writeFile(GLOVES_STATE, JSON.stringify(state, null, 2) + "\n", "utf8");
+  commitPush(`${REL_GLOVES}/state.json`, `chore(gloves): record lineup post ${name} [skip ci]`);
+  console.log("State updated (gloves rotation).");
 }
 
 main().catch((err) => {

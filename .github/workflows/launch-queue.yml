@@ -1,4 +1,4 @@
-name: J4K launch queue (daily)
+name: J4K daily glove post
 
 on:
   schedule:
@@ -37,7 +37,7 @@ jobs:
         working-directory: instagram-bot
         run: npm install
 
-      - name: Post next queued launch image
+      - name: Post today's glove (new model if queued, else lineup rotation)
         working-directory: instagram-bot
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
