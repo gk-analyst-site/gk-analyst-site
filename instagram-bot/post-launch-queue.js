@@ -113,11 +113,12 @@ async function main() {
   if (!state.history || typeof state.history !== "object") state.history = {};
   const gContext = await readJson(GLOVES_CONTEXT, {});
 
-  // Pick the least-recently-posted glove (never-posted first).
+  // Pick the least-recently-posted glove (never-posted first); random tiebreak
+  // so ads and branded cards interleave instead of posting in filename order.
   const sorted = gloves.slice().sort((a, b) => {
     const ta = state.history[a] ? Date.parse(state.history[a]) : 0;
     const tb = state.history[b] ? Date.parse(state.history[b]) : 0;
-    return ta - tb;
+    return (ta - tb) || (Math.random() - 0.5);
   });
   const name = sorted[0];
   const ext = path.extname(name).toLowerCase();
